@@ -127,6 +127,63 @@ func (s *ProvisionerServer) DriverCreateBucket(
 	}, nil
 }
 
+// DriverGetBucket returns information about an existing bucket, for static provisioning.
+// It never creates the bucket. If the bucket does not exist, it returns NotFound.
+func (s *ProvisionerServer) DriverGetBucket(
+	ctx context.Context,
+	req *cosi.DriverGetBucketRequest,
+) (*cosi.DriverGetBucketResponse, error) {
+	bucketName := req.GetBucketId()
+	if bucketName == "" {
+		return nil, status.Error(codes.InvalidArgument, "Missing required bucket_id in request")
+	}
+	parameters := req.GetParameters()
+
+	if !slices.ContainsFunc(
+		req.GetProtocols(),
+		func(p *cosi.ObjectProtocol) bool { return p.GetType() == cosi.ObjectProtocol_S3 },
+	) {
+		return nil, status.Error(codes.InvalidArgument, "Missing required S3 protocol in request")
+	}
+
+	s3cli, err := s.DynamicClient(ctx, parameters)
+	if err != nil {
+		if mpErr, ok := errors.AsType[s3.MissingParameterError](err); ok {
+			klog.ErrorS(err, "Failed to initialize S3 client due to missing parameter", "bucket", bucketName)
+			return nil, status.Error(codes.InvalidArgument,
+				"Failed to initialize S3 client due to missing parameter: \""+mpErr.Parameter+"\"")
+		}
+
+		klog.ErrorS(err, "Failed to initialize S3 client", "bucket", bucketName)
+		return nil, status.Error(codes.Internal, "Failed to initialize S3 client")
+	}
+
+	bucketInfo, err := s3cli.BucketInfo(ctx, bucketName)
+	if err != nil {
+		if _, ok := errors.AsType[s3.BucketNotFoundError](err); ok {
+			klog.ErrorS(err, "Bucket does not exist", "bucket", bucketName)
+			return nil, status.Error(codes.NotFound, "Bucket does not exist")
+		}
+
+		klog.ErrorS(err, "Failed to check bucket existence", "bucket", bucketName)
+		return nil, status.Error(codes.Internal, "Failed to check bucket existence")
+	}
+
+	klog.InfoS("Existing bucket found", "bucket", bucketName)
+	return &cosi.DriverGetBucketResponse{
+		BucketInfo: &cosi.BucketInfo{
+			S3: &cosi.S3BucketInfo{
+				BucketName: bucketName,
+				Endpoint:   bucketInfo.Endpoint,
+				Region:     bucketInfo.Region,
+				AddressingStyle: &cosi.S3AddressingStyle{
+					Style: cosi.S3AddressingStyle_PATH,
+				},
+			},
+		},
+	}, nil
+}
+
 // DriverDeleteBucket deletes a bucket if it exists. If the bucket does not exist, it returns success.
 func (s *ProvisionerServer) DriverDeleteBucket(
 	ctx context.Context,

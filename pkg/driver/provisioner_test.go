@@ -327,6 +327,167 @@ func TestProvisionerServer_CreateBucket(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// DriverGetBucket
+// ---------------------------------------------------------------------------
+
+func TestProvisionerServer_GetBucket(t *testing.T) {
+	s3Protocols := []*cosi.ObjectProtocol{{Type: cosi.ObjectProtocol_S3}}
+
+	for _, tc := range []struct {
+		provisionerServerTestBase
+
+		request          *cosi.DriverGetBucketRequest
+		expectedResponse *cosi.DriverGetBucketResponse
+		expectedCode     codes.Code
+		checkStub        func(t *testing.T, stub *stubs3.StubClient)
+	}{
+		// --- request validation -----------------------------------------------
+		{
+			provisionerServerTestBase: provisionerServerTestBase{
+				name: "missing bucket_id returns InvalidArgument",
+			},
+			request: &cosi.DriverGetBucketRequest{
+				Protocols: s3Protocols,
+			},
+			expectedCode: codes.InvalidArgument,
+		},
+		{
+			provisionerServerTestBase: provisionerServerTestBase{
+				name: "non-S3 protocol returns InvalidArgument",
+			},
+			request: &cosi.DriverGetBucketRequest{
+				BucketId:  "existing-bucket",
+				Protocols: []*cosi.ObjectProtocol{{Type: cosi.ObjectProtocol_AZURE}},
+			},
+			expectedCode: codes.InvalidArgument,
+		},
+		{
+			provisionerServerTestBase: provisionerServerTestBase{
+				name: "nil protocols list returns InvalidArgument",
+			},
+			request: &cosi.DriverGetBucketRequest{
+				BucketId: "existing-bucket",
+			},
+			expectedCode: codes.InvalidArgument,
+		},
+		// --- DynamicClient factory errors --------------------------------------
+		{
+			provisionerServerTestBase: provisionerServerTestBase{
+				name:             "DynamicClient MissingParameterError returns InvalidArgument",
+				dynamicClientErr: s3.MissingParameterError{Parameter: "adminSecretName"},
+			},
+			request: &cosi.DriverGetBucketRequest{
+				BucketId:  "existing-bucket",
+				Protocols: s3Protocols,
+			},
+			expectedCode: codes.InvalidArgument,
+		},
+		{
+			provisionerServerTestBase: provisionerServerTestBase{
+				name:             "DynamicClient generic error returns Internal",
+				dynamicClientErr: errGeneric,
+			},
+			request: &cosi.DriverGetBucketRequest{
+				BucketId:  "existing-bucket",
+				Protocols: s3Protocols,
+			},
+			expectedCode: codes.Internal,
+		},
+		// --- BucketInfo results -------------------------------------------------
+		{
+			provisionerServerTestBase: provisionerServerTestBase{
+				name:          "nonexistent bucket returns NotFound and does not create it",
+				dynamicClient: &stubs3.StubClient{},
+			},
+			request: &cosi.DriverGetBucketRequest{
+				BucketId:  "missing-bucket",
+				Protocols: s3Protocols,
+			},
+			expectedCode: codes.NotFound,
+			checkStub: func(t *testing.T, stub *stubs3.StubClient) {
+				assert.Empty(t, stub.Buckets, "DriverGetBucket must never create a bucket")
+			},
+		},
+		{
+			provisionerServerTestBase: provisionerServerTestBase{
+				name: "BucketInfo generic error returns Internal",
+				dynamicClient: &stubs3.StubClient{
+					BucketInfoErr: errGeneric,
+				},
+			},
+			request: &cosi.DriverGetBucketRequest{
+				BucketId:  "existing-bucket",
+				Protocols: s3Protocols,
+			},
+			expectedCode: codes.Internal,
+		},
+		{
+			provisionerServerTestBase: provisionerServerTestBase{
+				name: "existing bucket returns its info",
+				dynamicClient: &stubs3.StubClient{
+					Buckets: map[string]*s3.BucketInfo{
+						"existing-bucket": {
+							BucketName: "existing-bucket",
+							Endpoint:   "http://s3.example.com",
+							Region:     "us-east-1",
+						},
+					},
+				},
+			},
+			request: &cosi.DriverGetBucketRequest{
+				BucketId:  "existing-bucket",
+				Protocols: s3Protocols,
+			},
+			expectedResponse: &cosi.DriverGetBucketResponse{
+				BucketInfo: &cosi.BucketInfo{
+					S3: &cosi.S3BucketInfo{
+						BucketName: "existing-bucket",
+						Endpoint:   "http://s3.example.com",
+						Region:     "us-east-1",
+						AddressingStyle: &cosi.S3AddressingStyle{
+							Style: cosi.S3AddressingStyle_PATH,
+						},
+					},
+				},
+			},
+			checkStub: func(t *testing.T, stub *stubs3.StubClient) {
+				assert.Len(t, stub.Buckets, 1, "DriverGetBucket must never create a bucket")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := tc.buildServer()
+			actual, err := srv.DriverGetBucket(t.Context(), tc.request)
+
+			if tc.checkStub != nil {
+				stub, ok := tc.dynamicClient.(*stubs3.StubClient)
+				require.True(t, ok, "checkStub requires a *stubs3.StubClient")
+				tc.checkStub(t, stub)
+			}
+
+			if tc.expectedResponse != nil {
+				require.NoError(t, err)
+				require.NotNil(t, actual)
+				require.NotNil(t, actual.BucketInfo)
+				require.NotNil(t, actual.BucketInfo.S3)
+				assert.Equal(t, tc.expectedResponse.BucketInfo.S3.BucketName, actual.BucketInfo.S3.BucketName)
+				assert.Equal(t, tc.expectedResponse.BucketInfo.S3.Endpoint, actual.BucketInfo.S3.Endpoint)
+				assert.Equal(t, tc.expectedResponse.BucketInfo.S3.Region, actual.BucketInfo.S3.Region)
+				assert.Equal(t,
+					tc.expectedResponse.BucketInfo.S3.AddressingStyle.GetStyle(),
+					actual.BucketInfo.S3.AddressingStyle.GetStyle())
+
+				return
+			}
+
+			require.Error(t, err)
+			assert.Equal(t, tc.expectedCode, status.Code(err))
+			assert.Nil(t, actual)
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
 // DriverDeleteBucket
 // ---------------------------------------------------------------------------
 
